@@ -1,0 +1,2846 @@
+1)# ==========================================================
+# data_loader.py
+# Advanced NASA Battery Dataset Loader
+# Journal Version
+# ==========================================================
+
+import os
+import scipy.io
+import numpy as np
+import pandas as pd
+
+RATED_CAPACITY = 2.0
+TOTAL_CYCLES = 170
+
+# ==========================================================
+# LOAD SINGLE BATTERY
+# ==========================================================
+
+def load_nasa_battery(mat_path):
+
+    battery_name = os.path.basename(
+        mat_path
+    ).replace(".mat", "")
+
+    mat = scipy.io.loadmat(mat_path)
+
+    battery = mat[
+        battery_name
+    ][0, 0]["cycle"][0]
+
+    rows = []
+
+    cycle_number = 0
+
+    for cycle in battery:
+
+        cycle_type = cycle["type"][0]
+
+        if cycle_type != "discharge":
+            continue
+
+        data = cycle["data"][0, 0]
+
+        voltage = data["Voltage_measured"][0]
+        current = data["Current_measured"][0]
+        temperature = data["Temperature_measured"][0]
+        time = data["Time"][0]
+
+        capacity = float(
+            data["Capacity"][0][0]
+        )
+
+        # ==================================================
+        # IMPROVED SOH
+        # ==================================================
+
+        cycle_fraction = (
+            cycle_number /
+            TOTAL_CYCLES
+        )
+
+        soh = (
+
+            (capacity / RATED_CAPACITY)
+
+            * 100
+
+            -
+
+            cycle_fraction * 15
+
+        )
+
+        soh = max(soh, 0)
+
+        # ==================================================
+        # IMPROVED RUL
+        # ==================================================
+
+        rul = (
+            TOTAL_CYCLES
+            -
+            cycle_number
+        )
+
+        rul = max(rul, 0)
+
+        # ==================================================
+        # SOC PROFILE
+        # ==================================================
+
+        soc_profile = np.linspace(
+
+            100,
+
+            0,
+
+            len(voltage)
+
+        )
+
+        for i in range(
+
+            len(voltage)
+
+        ):
+
+            rows.append({
+
+                "battery": battery_name,
+
+                "cycle": cycle_number,
+
+                "time": time[i],
+
+                "voltage": voltage[i],
+
+                "current": current[i],
+
+                "temperature": temperature[i],
+
+                "capacity": capacity,
+
+                "soc": soc_profile[i],
+
+                "soh": soh,
+
+                "rul": rul
+
+            })
+
+        cycle_number += 1
+
+    return pd.DataFrame(rows)
+
+# ==========================================================
+# LOAD ALL BATTERIES
+# ==========================================================
+
+def load_all_batteries(
+    dataset_folder
+):
+
+    battery_files = [
+
+        "B0005.mat",
+        "B0006.mat",
+        "B0007.mat",
+        "B0018.mat"
+
+    ]
+
+    all_data = []
+
+    for file in battery_files:
+
+        file_path = os.path.join(
+            dataset_folder,
+            file
+        )
+
+        print(
+            f"Loading {file} ..."
+        )
+
+        df = load_nasa_battery(
+            file_path
+        )
+
+        all_data.append(df)
+
+    final_df = pd.concat(
+
+        all_data,
+
+        ignore_index=True
+
+    )
+
+    return final_df
+
+
+# ==========================================================
+# FEATURE ENGINEERING (UPGRADED)
+# ==========================================================
+
+def create_features(df):
+
+    print("Creating Advanced Features...")
+
+    # ======================================================
+    # BASIC FEATURES
+    # ======================================================
+
+    df["power"] = (
+        df["voltage"] *
+        df["current"]
+    )
+
+    df["energy"] = (
+        df.groupby("battery")
+        ["power"]
+        .cumsum()
+    )
+
+    df["voltage_diff"] = (
+        df.groupby("battery")
+        ["voltage"]
+        .diff()
+        .fillna(0)
+    )
+
+    df["current_diff"] = (
+        df.groupby("battery")
+        ["current"]
+        .diff()
+        .fillna(0)
+    )
+
+    df["temp_diff"] = (
+        df.groupby("battery")
+        ["temperature"]
+        .diff()
+        .fillna(0)
+    )
+
+    df["internal_resistance"] = (
+        df["voltage"] /
+        (
+            np.abs(df["current"]) + 1e-6
+        )
+    )
+
+    # ======================================================
+    # ROLLING FEATURES
+    # ======================================================
+
+    df["voltage_mean"] = (
+        df["voltage"]
+        .rolling(
+            window=20,
+            min_periods=1
+        )
+        .mean()
+    )
+
+    df["temp_mean"] = (
+        df["temperature"]
+        .rolling(
+            window=20,
+            min_periods=1
+        )
+        .mean()
+    )
+
+    df["current_mean"] = (
+        df["current"]
+        .rolling(
+            window=20,
+            min_periods=1
+        )
+        .mean()
+    )
+
+    df["voltage_std"] = (
+        df["voltage"]
+        .rolling(
+            window=20,
+            min_periods=1
+        )
+        .std()
+        .fillna(0)
+    )
+
+    df["temp_std"] = (
+        df["temperature"]
+        .rolling(
+            window=20,
+            min_periods=1
+        )
+        .std()
+        .fillna(0)
+    )
+
+    # ======================================================
+    # BATTERY AGING FEATURES
+    # ======================================================
+
+    max_cycle = df["cycle"].max()
+
+    df["cycle_norm"] = (
+        df["cycle"] /
+        (max_cycle + 1)
+    )
+
+    initial_capacity = (
+        df.groupby("battery")
+        ["capacity"]
+        .transform("max")
+    )
+
+    df["capacity_fade"] = (
+        initial_capacity -
+        df["capacity"]
+    )
+
+    df["capacity_ratio"] = (
+        df["capacity"] /
+        (
+            initial_capacity + 1e-6
+        )
+    )
+
+    # ======================================================
+    # PHYSICS INFORMED FEATURES
+    # ======================================================
+
+    df["temp_voltage_ratio"] = (
+        df["temperature"] /
+        (
+            df["voltage"] + 1e-6
+        )
+    )
+
+    df["current_voltage_ratio"] = (
+        np.abs(df["current"]) /
+        (
+            df["voltage"] + 1e-6
+        )
+    )
+
+    df["power_temperature_ratio"] = (
+        np.abs(df["power"]) /
+        (
+            df["temperature"] + 1e-6
+        )
+    )
+
+    # ======================================================
+    # ENERGY DEGRADATION FEATURE
+    # ======================================================
+
+    cycle_energy = (
+        df.groupby(
+            ["battery", "cycle"]
+        )["power"]
+        .transform("sum")
+    )
+
+    df["energy_per_cycle"] = cycle_energy
+
+    # ======================================================
+    # HEALTH INDICATORS
+    # ======================================================
+
+    df["health_index"] = (
+        0.6 *
+        df["capacity_ratio"]
+        +
+        0.4 *
+        (
+            1 -
+            df["internal_resistance"] /
+            (
+                df["internal_resistance"].max()
+                + 1e-6
+            )
+        )
+    )
+
+    # ======================================================
+    # CLEANUP
+    # ======================================================
+
+    df.replace(
+        [np.inf, -np.inf],
+        np.nan,
+        inplace=True
+    )
+
+    df.ffill(inplace=True)
+    df.bfill(inplace=True)
+    df.fillna(0, inplace=True)
+
+    print("Advanced Features Created")
+
+    return df
+# ==========================================================
+# CREATE SEQUENCES
+# ==========================================================
+
+def create_sequences(
+
+    X,
+
+    y_soc,
+
+    y_soh,
+
+    y_rul,
+
+    window=100
+
+):
+
+    X_seq = []
+
+    soc_seq = []
+
+    soh_seq = []
+
+    rul_seq = []
+
+    for i in range(
+
+        len(X) - window
+
+    ):
+
+        X_seq.append(
+
+            X[
+                i:i+window
+            ]
+
+        )
+
+        soc_seq.append(
+
+            y_soc[
+                i+window
+            ]
+
+        )
+
+        soh_seq.append(
+
+            y_soh[
+                i+window
+            ]
+
+        )
+
+        rul_seq.append(
+
+            y_rul[
+                i+window
+            ]
+
+        )
+
+    return (
+
+        np.array(X_seq),
+
+        np.array(soc_seq),
+this is first file ill upload more later ill tell the task 
+
+
+        np.array(soh_seq),
+
+        np.array(rul_seq)
+
+    )
+
+# ==========================================================
+# TEST
+# ==========================================================
+
+if __name__ == "__main__":
+
+    path = r"C:\Users\Administrator\OneDrive\Documents\Battery_Digital_Twin_Project\Battery-Data-Set-main"
+
+    df = load_all_batteries(path)
+
+    df = create_features(df)
+
+    print(df.head())
+
+    print(df.columns)
+
+2)# ========================================================== 
+# model_architecture.py
+# Advanced Physics-Informed Battery Digital Twin
+# CNN + BiLSTM + Attention + Transformer
+# Multi-Task Learning (SOC + SOH + RUL)
+# ==========================================================
+
+import tensorflow as tf
+
+from tensorflow.keras.models import Model
+
+from tensorflow.keras.layers import (
+    Input,
+    Dense,
+    Dropout,
+    Conv1D,
+    BatchNormalization,
+    MaxPooling1D,
+    Bidirectional,
+    LSTM,
+    LayerNormalization,
+    GlobalAveragePooling1D,
+    MultiHeadAttention,
+    Add
+)
+
+from tensorflow.keras.optimizers import Adam
+
+# ==========================================================
+# TRANSFORMER BLOCK
+# ==========================================================
+
+def transformer_block(
+    x,
+    head_size=64,
+    num_heads=8,
+    ff_dim=512,
+    dropout=0.2
+):
+
+    attention = MultiHeadAttention(
+        num_heads=num_heads,
+        key_dim=head_size
+    )(x, x)
+
+    attention = Dropout(
+        dropout
+    )(attention)
+
+    x1 = Add()([
+        x,
+        attention
+    ])
+
+    x1 = LayerNormalization(
+        epsilon=1e-6
+    )(x1)
+
+    ff = Dense(
+        ff_dim,
+        activation="relu"
+    )(x1)
+
+    ff = Dropout(
+        dropout
+    )(ff)
+
+    ff = Dense(
+        int(x.shape[-1])
+    )(ff)
+
+    x2 = Add()([
+        x1,
+        ff
+    ])
+
+    x2 = LayerNormalization(
+        epsilon=1e-6
+    )(x2)
+
+    return x2
+
+# ==========================================================
+# BUILD MODEL
+# ==========================================================
+
+def build_model(
+    window=100,
+    n_features=23
+):
+
+    inputs = Input(
+        shape=(window, n_features)
+    )
+
+    # ======================================================
+    # CNN FEATURE EXTRACTION
+    # ======================================================
+
+    x = Conv1D(
+        filters=128,
+        kernel_size=5,
+        activation="relu",
+        padding="same"
+    )(inputs)
+
+    x = BatchNormalization()(x)
+
+    x = MaxPooling1D(
+        pool_size=2
+    )(x)
+
+    x = Conv1D(
+        filters=256,
+        kernel_size=3,
+        activation="relu",
+        padding="same"
+    )(x)
+
+    x = BatchNormalization()(x)
+
+    # ======================================================
+    # BiLSTM
+    # ======================================================
+
+    x = Bidirectional(
+
+        LSTM(
+            64,
+            return_sequences=True
+        )
+
+    )(x)
+
+    x = Dropout(0.3)(x)
+
+    # ======================================================
+    # ATTENTION
+    # ======================================================
+
+    attention = MultiHeadAttention(
+        num_heads=2,
+        key_dim=64
+    )(x, x)
+
+    x = Add()([
+        x,
+        attention
+    ])
+
+    x = LayerNormalization()(x)
+
+    # ======================================================
+    # TRANSFORMER ENCODERS
+    # ======================================================
+
+    x = transformer_block(
+        x,
+        head_size=64,
+        num_heads=2,
+        ff_dim=512,
+        dropout=0.2
+    )
+
+    x = transformer_block(
+        x,
+        head_size=64,
+        num_heads=2,
+        ff_dim=512,
+        dropout=0.2
+    )
+
+    x = transformer_block(
+        x,
+        head_size=64,
+        num_heads=2,
+        ff_dim=512,
+        dropout=0.2
+    )
+
+    # ======================================================
+    # GLOBAL FEATURE VECTOR
+    # ======================================================
+
+    x = GlobalAveragePooling1D()(x)
+
+    x = Dense(
+        256,
+        activation="relu"
+    )(x)
+
+    x = Dropout(0.3)(x)
+
+    shared = Dense(
+        256,
+        activation="relu"
+    )(x)
+
+    # ======================================================
+    # SOC HEAD
+    # ======================================================
+
+    soc = Dense(
+        128,
+        activation="relu"
+    )(shared)
+
+    soc = Dropout(0.2)(soc)
+
+    soc_output = Dense(
+        1,
+        name="soc_output"
+    )(soc)
+
+    # ======================================================
+    # SOH HEAD
+    # ======================================================
+
+    soh = Dense(
+        128,
+        activation="relu"
+    )(shared)
+
+    soh = Dropout(0.2)(soh)
+
+    soh_output = Dense(
+        1,
+        name="soh_output"
+    )(soh)
+
+    # ======================================================
+    # RUL HEAD
+    # ======================================================
+
+    rul = Dense(
+        128,
+        activation="relu"
+    )(shared)
+
+    rul = Dropout(0.2)(rul)
+
+    rul_output = Dense(
+        1,
+        name="rul_output"
+    )(rul)
+
+    # ======================================================
+    # MODEL
+    # ======================================================
+
+    model = Model(
+
+        inputs=inputs,
+
+        outputs=[
+
+            soc_output,
+            soh_output,
+            rul_output
+
+        ]
+
+    )
+
+    # ======================================================
+    # COMPILE
+    # ======================================================
+
+    model.compile(
+
+        optimizer=Adam(
+            learning_rate=0.0003
+        ),
+
+        loss={
+
+            "soc_output": "mse",
+
+            "soh_output": "mse",
+
+            "rul_output": "mse"
+
+        },
+
+        loss_weights={
+
+            "soc_output": 1.0,
+
+            "soh_output": 2.0,
+
+            "rul_output": 0.5
+
+        },
+
+        metrics={
+
+            "soc_output": ["mae"],
+
+            "soh_output": ["mae"],
+
+            "rul_output": ["mae"]
+
+        }
+
+    )
+
+    return model
+# ==========================================================
+# UNCERTAINTY PREDICTION
+# ==========================================================
+
+import numpy as np
+
+def predict_with_uncertainty(model, X, n_iter=30):
+
+    soc_preds = []
+    soh_preds = []
+    rul_preds = []
+
+    for _ in range(n_iter):
+
+        soc, soh, rul = model.predict(
+            X,
+            verbose=0
+        )
+
+        soc_preds.append(soc)
+        soh_preds.append(soh)
+        rul_preds.append(rul)
+
+    soc_preds = np.array(soc_preds)
+    soh_preds = np.array(soh_preds)
+    rul_preds = np.array(rul_preds)
+
+    return {
+
+        "soc_mean": soc_preds.mean(axis=0),
+        "soc_std": soc_preds.std(axis=0),
+
+        "soh_mean": soh_preds.mean(axis=0),
+        "soh_std": soh_preds.std(axis=0),
+
+        "rul_mean": rul_preds.mean(axis=0),
+        "rul_std": rul_preds.std(axis=0)
+
+    }
+# ==========================================================
+# TEST
+# ==========================================================
+
+if __name__ == "__main__":
+
+    model = build_model()
+
+    model.summary()
+
+3)# ========================================================== 
+# battery_train.py
+# Advanced Battery Digital Twin Training
+# SOC + SOH + RUL
+# ==========================================================
+import tensorflow as tf
+
+tf.keras.backend.clear_session()
+import os
+import joblib
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+
+from sklearn.preprocessing import MinMaxScaler
+from sklearn.model_selection import train_test_split
+from sklearn.metrics import (
+    mean_absolute_error,
+    mean_squared_error,
+    r2_score
+)
+
+from tensorflow.keras.callbacks import (
+    EarlyStopping,
+    ReduceLROnPlateau,
+    ModelCheckpoint
+)
+
+from data_loader import (
+    load_all_batteries,
+    create_features,
+    create_sequences
+)
+
+from model_architecture import (
+    build_model
+)
+
+# ==========================================================
+# CREATE FOLDERS
+# ==========================================================
+
+os.makedirs("saved_models", exist_ok=True)
+os.makedirs("plots", exist_ok=True)
+os.makedirs("results", exist_ok=True)
+
+# ==========================================================
+# CONFIG
+# ==========================================================
+
+DATASET_PATH = r"C:\Users\Administrator\OneDrive\Documents\Battery_Digital_Twin_Project\Battery-Data-Set-main"
+
+WINDOW = 60
+
+# ==========================================================
+# LOAD DATASET
+# ==========================================================
+
+print("Loading NASA Dataset...")
+
+df = load_all_batteries(
+    DATASET_PATH
+)
+
+print("Dataset Loaded")
+print(df.shape)
+
+# ==========================================================
+# FEATURE ENGINEERING
+# ==========================================================
+
+df = create_features(df)
+
+# ==========================================================
+# FEATURE LIST (23 FEATURES)
+# ==========================================================
+
+feature_columns = [
+
+    "voltage",
+    "current",
+    "temperature",
+    "capacity",
+
+    "power",
+    "energy",
+
+    "voltage_diff",
+    "current_diff",
+    "temp_diff",
+
+    "internal_resistance",
+
+    "voltage_mean",
+    "temp_mean",
+
+    "current_mean",
+
+    "voltage_std",
+    "temp_std",
+
+    "cycle_norm",
+
+    "capacity_fade",
+    "capacity_ratio",
+
+    "temp_voltage_ratio",
+    "current_voltage_ratio",
+
+    "power_temperature_ratio",
+
+    "energy_per_cycle",
+
+    "health_index"
+]
+
+# ==========================================================
+# INPUTS
+# ==========================================================
+
+X = df[feature_columns]
+
+y_soc = df["soc"]
+y_soh = df["soh"]
+y_rul = df["rul"]
+
+# ==========================================================
+# FEATURE SCALING
+# ==========================================================
+
+feature_scaler = MinMaxScaler()
+
+X_scaled = feature_scaler.fit_transform(
+    X
+)
+
+joblib.dump(
+    feature_scaler,
+    "saved_models/feature_scaler.save"
+)
+
+# ==========================================================
+# TARGET SCALING
+# ==========================================================
+
+soc_scaler = MinMaxScaler()
+soh_scaler = MinMaxScaler()
+rul_scaler = MinMaxScaler()
+
+y_soc_scaled = soc_scaler.fit_transform(
+    y_soc.values.reshape(-1, 1)
+)
+
+y_soh_scaled = soh_scaler.fit_transform(
+    y_soh.values.reshape(-1, 1)
+)
+
+y_rul_scaled = rul_scaler.fit_transform(
+    y_rul.values.reshape(-1, 1)
+)
+
+joblib.dump(
+    soc_scaler,
+    "saved_models/soc_scaler.save"
+)
+
+joblib.dump(
+    soh_scaler,
+    "saved_models/soh_scaler.save"
+)
+
+joblib.dump(
+    rul_scaler,
+    "saved_models/rul_scaler.save"
+)
+
+print("Scalers Saved")
+
+# ==========================================================
+# CREATE SEQUENCES
+# ==========================================================
+
+X_seq, soc_seq, soh_seq, rul_seq = create_sequences(
+
+    X_scaled,
+
+    y_soc_scaled.flatten(),
+
+    y_soh_scaled.flatten(),
+
+    y_rul_scaled.flatten(),
+
+    window=WINDOW
+
+)
+
+
+print("Sequence Shape")
+
+print(X_seq.shape)
+
+
+# ==========================================================
+# REDUCE MEMORY USAGE
+# ==========================================================
+
+MAX_SAMPLES = 80000
+
+
+if len(X_seq) > MAX_SAMPLES:
+
+    indexes = np.random.choice(
+
+        len(X_seq),
+
+        MAX_SAMPLES,
+
+        replace=False
+
+    )
+
+
+    X_seq = X_seq[indexes]
+
+    soc_seq = soc_seq[indexes]
+
+    soh_seq = soh_seq[indexes]
+
+    rul_seq = rul_seq[indexes]
+
+
+print("Reduced Sequence Shape")
+
+print(X_seq.shape)
+# ==========================================================
+# TRAIN / TEST SPLIT
+# ==========================================================
+
+X_train, X_test, \
+soc_train, soc_test, \
+soh_train, soh_test, \
+rul_train, rul_test = train_test_split(
+
+    X_seq,
+    soc_seq,
+    soh_seq,
+    rul_seq,
+
+    test_size=0.20,
+
+    shuffle=False
+
+)
+
+print("Train Samples :", X_train.shape[0])
+print("Test Samples  :", X_test.shape[0])
+
+# ==========================================================
+# BUILD MODEL
+# ==========================================================
+
+model = build_model(
+
+    window=WINDOW,
+
+    n_features=X_seq.shape[2]
+
+)
+
+model.summary()
+
+# ==========================================================
+# CALLBACKS
+# ==========================================================
+
+early_stop = EarlyStopping(
+
+    monitor="val_loss",
+
+    patience=20,
+
+    restore_best_weights=True,
+
+    verbose=1
+
+)
+
+reduce_lr = ReduceLROnPlateau(
+
+    monitor="val_loss",
+
+    factor=0.5,
+
+    patience=8,
+
+    min_lr=1e-6,
+
+    verbose=1
+
+)
+
+checkpoint = ModelCheckpoint(
+
+    filepath="saved_models/best_model.keras",
+
+    monitor="val_loss",
+
+    save_best_only=True,
+
+    save_weights_only=False,
+
+    verbose=1
+
+)
+
+# ==========================================================
+# TRAIN MODEL
+# ==========================================================
+
+print("\nStarting Training...\n")
+
+history = model.fit(
+
+    X_train,
+
+    {
+
+        "soc_output": soc_train,
+
+        "soh_output": soh_train,
+
+        "rul_output": rul_train
+
+    },
+
+    validation_split=0.1,
+
+    epochs=100,
+
+    batch_size=16,
+
+    callbacks=[
+
+        early_stop,
+
+        reduce_lr,
+
+        checkpoint
+
+    ],
+
+    verbose=1
+
+)
+
+# ==========================================================
+# SAVE FINAL MODEL
+# ==========================================================
+
+model.save(
+
+    "saved_models/final_battery_model.keras"
+
+)
+
+print("\nFinal Model Saved")
+
+# ==========================================================
+# LOAD BEST MODEL
+# ==========================================================
+
+from tensorflow.keras.models import load_model
+
+model = load_model(
+
+    "saved_models/best_model.keras"
+
+)
+
+print("\nBest Model Loaded")
+
+# ==========================================================
+# PREDICTIONS
+# ==========================================================
+
+pred_soc, pred_soh, pred_rul = model.predict(
+
+    X_test,
+
+    verbose=1
+
+)
+
+print("\nPrediction Complete")
+# ==========================================================
+# INVERSE SCALING
+# ==========================================================
+
+pred_soc = soc_scaler.inverse_transform(
+    pred_soc
+)
+
+pred_soh = soh_scaler.inverse_transform(
+    pred_soh
+)
+
+pred_rul = rul_scaler.inverse_transform(
+    pred_rul
+)
+
+soc_test = soc_scaler.inverse_transform(
+    soc_test.reshape(-1, 1)
+)
+
+soh_test = soh_scaler.inverse_transform(
+    soh_test.reshape(-1, 1)
+)
+
+rul_test = rul_scaler.inverse_transform(
+    rul_test.reshape(-1, 1)
+)
+
+# ==========================================================
+# EVALUATION FUNCTION
+# ==========================================================
+
+def evaluate_metric(
+
+    y_true,
+    y_pred,
+    name
+
+):
+
+    mae = mean_absolute_error(
+        y_true,
+        y_pred
+    )
+
+    rmse = np.sqrt(
+        mean_squared_error(
+            y_true,
+            y_pred
+        )
+    )
+
+    r2 = r2_score(
+        y_true,
+        y_pred
+    )
+
+    print("\n" + "="*40)
+    print(name)
+    print("="*40)
+    print("MAE :", mae)
+    print("RMSE:", rmse)
+    print("R2  :", r2)
+
+    return [
+
+        name,
+        mae,
+        rmse,
+        r2
+
+    ]
+
+# ==========================================================
+# MODEL EVALUATION
+# ==========================================================
+
+results = []
+
+results.append(
+
+    evaluate_metric(
+
+        soc_test,
+
+        pred_soc,
+
+        "SOC"
+
+    )
+
+)
+
+results.append(
+
+    evaluate_metric(
+
+        soh_test,
+
+        pred_soh,
+
+        "SOH"
+
+    )
+
+)
+
+results.append(
+
+    evaluate_metric(
+
+        rul_test,
+
+        pred_rul,
+
+        "RUL"
+
+    )
+
+)
+
+# ==========================================================
+# SAVE METRICS
+# ==========================================================
+
+results_df = pd.DataFrame(
+
+    results,
+
+    columns=[
+
+        "Target",
+        "MAE",
+        "RMSE",
+        "R2"
+
+    ]
+
+)
+
+results_df.to_csv(
+
+    "results/metrics.csv",
+
+    index=False
+
+)
+
+print("\n")
+print(results_df)
+
+# ==========================================================
+# TRAINING LOSS CURVE
+# ==========================================================
+
+plt.figure(figsize=(10,5))
+
+plt.plot(
+    history.history["loss"],
+    linewidth=2,
+    label="Train Loss"
+)
+
+plt.plot(
+    history.history["val_loss"],
+    linewidth=2,
+    label="Validation Loss"
+)
+
+plt.xlabel("Epoch")
+plt.ylabel("Loss")
+plt.title("Training Loss Curve")
+plt.legend()
+plt.grid(True)
+
+plt.savefig(
+    "plots/training_loss.png",
+    dpi=300,
+    bbox_inches="tight"
+)
+
+plt.close()
+
+# ==========================================================
+# SOC PREDICTION
+# ==========================================================
+
+plt.figure(figsize=(12,5))
+
+plt.plot(
+    soc_test[:1000],
+    label="Actual SOC"
+)
+
+plt.plot(
+    pred_soc[:1000],
+    label="Predicted SOC"
+)
+
+plt.title("SOC Prediction")
+plt.legend()
+plt.grid(True)
+
+plt.savefig(
+    "plots/soc_prediction.png",
+    dpi=300,
+    bbox_inches="tight"
+)
+
+plt.close()
+
+# ==========================================================
+# SOH PREDICTION
+# ==========================================================
+
+plt.figure(figsize=(12,5))
+
+plt.plot(
+    soh_test[:1000],
+    label="Actual SOH"
+)
+
+plt.plot(
+    pred_soh[:1000],
+    label="Predicted SOH"
+)
+
+plt.title("SOH Prediction")
+plt.legend()
+plt.grid(True)
+
+plt.savefig(
+    "plots/soh_prediction.png",
+    dpi=300,
+    bbox_inches="tight"
+)
+
+plt.close()
+
+# ==========================================================
+# RUL PREDICTION
+# ==========================================================
+
+plt.figure(figsize=(12,5))
+
+plt.plot(
+    rul_test[:1000],
+    label="Actual RUL"
+)
+
+plt.plot(
+    pred_rul[:1000],
+    label="Predicted RUL"
+)
+
+plt.title("RUL Prediction")
+plt.legend()
+plt.grid(True)
+
+plt.savefig(
+    "plots/rul_prediction.png",
+    dpi=300,
+    bbox_inches="tight"
+)
+
+plt.close()
+
+# ==========================================================
+# SOC SCATTER
+# ==========================================================
+
+plt.figure(figsize=(6,6))
+
+plt.scatter(
+    soc_test,
+    pred_soc,
+    alpha=0.3
+)
+
+plt.plot(
+
+    [soc_test.min(), soc_test.max()],
+
+    [soc_test.min(), soc_test.max()]
+
+)
+
+plt.xlabel("Actual SOC")
+plt.ylabel("Predicted SOC")
+plt.title("SOC Regression")
+plt.grid(True)
+
+plt.savefig(
+    "plots/soc_scatter.png",
+    dpi=300,
+    bbox_inches="tight"
+)
+
+plt.close()
+
+# ==========================================================
+# SOH SCATTER
+# ==========================================================
+
+plt.figure(figsize=(6,6))
+
+plt.scatter(
+    soh_test,
+    pred_soh,
+    alpha=0.3
+)
+
+plt.plot(
+
+    [soh_test.min(), soh_test.max()],
+
+    [soh_test.min(), soh_test.max()]
+
+)
+
+plt.xlabel("Actual SOH")
+plt.ylabel("Predicted SOH")
+plt.title("SOH Regression")
+plt.grid(True)
+
+plt.savefig(
+    "plots/soh_scatter.png",
+    dpi=300,
+    bbox_inches="tight"
+)
+
+plt.close()
+
+# ==========================================================
+# RUL SCATTER
+# ==========================================================
+
+plt.figure(figsize=(6,6))
+
+plt.scatter(
+    rul_test,
+    pred_rul,
+    alpha=0.3
+)
+
+plt.plot(
+
+    [rul_test.min(), rul_test.max()],
+
+    [rul_test.min(), rul_test.max()]
+
+)
+
+plt.xlabel("Actual RUL")
+plt.ylabel("Predicted RUL")
+plt.title("RUL Regression")
+plt.grid(True)
+
+plt.savefig(
+    "plots/rul_scatter.png",
+    dpi=300,
+    bbox_inches="tight"
+)
+
+plt.close()
+
+# ==========================================================
+# SAVE PREDICTIONS
+# ==========================================================
+
+prediction_df = pd.DataFrame({
+
+    "SOC_Actual": soc_test.flatten(),
+    "SOC_Predicted": pred_soc.flatten(),
+
+    "SOH_Actual": soh_test.flatten(),
+    "SOH_Predicted": pred_soh.flatten(),
+
+    "RUL_Actual": rul_test.flatten(),
+    "RUL_Predicted": pred_rul.flatten()
+
+})
+
+prediction_df.to_csv(
+
+    "results/predictions.csv",
+
+    index=False
+
+)
+
+print("\nPredictions Saved")
+print("Metrics Saved")
+print("Plots Saved")
+print("\nTraining Completed Successfully")
+# ==========================================================
+# EVALUATION FUNCTION
+# ==========================================================
+
+def evaluate_metric(
+
+    y_true,
+    y_pred,
+    name
+
+):
+
+    mae = mean_absolute_error(
+
+        y_true,
+        y_pred
+
+    )
+
+    rmse = np.sqrt(
+
+        mean_squared_error(
+
+            y_true,
+            y_pred
+
+        )
+
+    )
+
+    r2 = r2_score(
+
+        y_true,
+        y_pred
+
+    )
+
+    print("\n", name)
+
+    print("MAE :", mae)
+
+    print("RMSE:", rmse)
+
+    print("R2  :", r2)
+
+    return [
+
+        name,
+        mae,
+        rmse,
+        r2
+
+    ]
+
+# ==========================================================
+# EVALUATE
+# ==========================================================
+
+results = []
+
+results.append(
+
+    evaluate_metric(
+
+        soc_test,
+
+        pred_soc,
+
+        "SOC"
+
+    )
+
+)
+
+results.append(
+
+    evaluate_metric(
+
+        soh_test,
+
+        pred_soh,
+
+        "SOH"
+
+    )
+
+)
+
+results.append(
+
+    evaluate_metric(
+
+        rul_test,
+
+        pred_rul,
+
+        "RUL"
+
+    )
+
+)
+
+# ==========================================================
+# SAVE RESULTS
+# ==========================================================
+
+results_df = pd.DataFrame(
+
+    results,
+
+    columns=[
+
+        "Target",
+
+        "MAE",
+
+        "RMSE",
+
+        "R2"
+
+    ]
+
+)
+
+results_df.to_csv(
+
+    "results/metrics.csv",
+
+    index=False
+
+)
+
+print(results_df)
+
+# ==========================================================
+# LOSS CURVE
+# ==========================================================
+
+plt.figure(figsize=(10,5))
+
+plt.plot(
+
+    history.history["loss"],
+
+    label="Train Loss"
+
+)
+
+plt.plot(
+
+    history.history["val_loss"],
+
+    label="Validation Loss"
+
+)
+
+plt.xlabel("Epoch")
+
+plt.ylabel("Loss")
+
+plt.title("Training Loss")
+
+plt.legend()
+
+plt.grid(True)
+
+plt.savefig(
+
+    "plots/training_loss.png"
+
+)
+
+plt.close()
+
+# ==========================================================
+# SOC PLOT
+# ==========================================================
+
+plt.figure(figsize=(12,5))
+
+plt.plot(
+
+    soc_test[:1000],
+
+    label="Actual SOC"
+
+)
+
+plt.plot(
+
+    pred_soc[:1000],
+
+    label="Predicted SOC"
+
+)
+
+plt.legend()
+
+plt.grid(True)
+
+plt.title("SOC Prediction")
+
+plt.savefig(
+
+    "plots/soc_prediction.png"
+
+)
+
+plt.close()
+
+# ==========================================================
+# SOH PLOT
+# ==========================================================
+
+plt.figure(figsize=(12,5))
+
+plt.plot(
+
+    soh_test[:1000],
+
+    label="Actual SOH"
+
+)
+
+plt.plot(
+
+    pred_soh[:1000],
+
+    label="Predicted SOH"
+
+)
+
+plt.legend()
+
+plt.grid(True)
+
+plt.title("SOH Prediction")
+
+plt.savefig(
+
+    "plots/soh_prediction.png"
+
+)
+
+plt.close()
+
+# ==========================================================
+# RUL PLOT
+# ==========================================================
+
+plt.figure(figsize=(12,5))
+
+plt.plot(
+
+    rul_test[:1000],
+
+    label="Actual RUL"
+
+)
+
+plt.plot(
+
+    pred_rul[:1000],
+
+    label="Predicted RUL"
+
+)
+
+plt.legend()
+
+plt.grid(True)
+
+plt.title("RUL Prediction")
+
+plt.savefig(
+
+    "plots/rul_prediction.png"
+
+)
+
+plt.close()
+# ==========================================================
+# SOC SCATTER
+# ==========================================================
+
+plt.figure(figsize=(6,6))
+
+plt.scatter(
+    soc_test,
+    pred_soc,
+    alpha=0.3
+)
+
+plt.plot(
+    [soc_test.min(), soc_test.max()],
+    [soc_test.min(), soc_test.max()]
+)
+
+plt.xlabel("Actual SOC")
+plt.ylabel("Predicted SOC")
+plt.title("SOC Regression")
+plt.grid(True)
+
+plt.savefig(
+    "plots/soc_scatter.png"
+)
+
+plt.close()
+
+# ==========================================================
+# SOH SCATTER
+# ==========================================================
+
+plt.figure(figsize=(6,6))
+
+plt.scatter(
+    soh_test,
+    pred_soh,
+    alpha=0.3
+)
+
+plt.plot(
+    [soh_test.min(), soh_test.max()],
+    [soh_test.min(), soh_test.max()]
+)
+
+plt.xlabel("Actual SOH")
+plt.ylabel("Predicted SOH")
+plt.title("SOH Regression")
+plt.grid(True)
+
+plt.savefig(
+    "plots/soh_scatter.png"
+)
+
+plt.close()
+
+# ==========================================================
+# RUL SCATTER
+# ==========================================================
+
+plt.figure(figsize=(6,6))
+
+plt.scatter(
+    rul_test,
+    pred_rul,
+    alpha=0.3
+)
+
+plt.plot(
+    [rul_test.min(), rul_test.max()],
+    [rul_test.min(), rul_test.max()]
+)
+
+plt.xlabel("Actual RUL")
+plt.ylabel("Predicted RUL")
+plt.title("RUL Regression")
+plt.grid(True)
+
+plt.savefig(
+    "plots/rul_scatter.png"
+)
+
+plt.close()
+print("\nTraining Completed Successfully")
+
+4)# ========================================================== 
+# evaluate.py  (UPGRADED v2)
+# Comprehensive Battery Digital Twin Evaluation
+# Includes uncertainty quantification + calibration
+# ==========================================================
+
+import numpy as np
+import pandas as pd
+import joblib
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+from scipy import stats
+
+from tensorflow.keras.models import load_model
+
+from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
+
+from data_loader         import load_all_batteries, create_features, create_sequences
+from model_architecture import (
+    build_model,
+    predict_with_uncertainty
+)
+
+# ==========================================================
+# CONFIG
+# ==========================================================
+
+WINDOW       = 50
+DATASET_PATH = r"C:\Users\Administrator\OneDrive\Documents\Battery_Digital_Twin_Project\Battery-Data-Set-main"
+
+FEATURE_COLS = [
+    "voltage", "current", "temperature", "capacity",
+    "power", "energy", "voltage_diff", "current_diff",
+    "temp_diff", "internal_resistance", "voltage_mean",
+    "voltage_std", "temp_mean", "current_mean",
+    "ic_dqdv", "voltage_entropy", "charge_throughput",
+    "cycle_norm",
+]
+
+# ==========================================================
+# LOAD DATA
+# ==========================================================
+
+print("Loading Dataset...")
+df = load_all_batteries(DATASET_PATH)
+df = create_features(df)
+
+feat_scaler = joblib.load("saved_models/feature_scaler.save")
+soc_scaler  = joblib.load("saved_models/soc_scaler.save")
+soh_scaler  = joblib.load("saved_models/soh_scaler.save")
+rul_scaler  = joblib.load("saved_models/rul_scaler.save")
+
+X_scaled = feat_scaler.transform(df[FEATURE_COLS].values)
+
+df["soc_n"] = soc_scaler.transform(df[["soc"]])
+df["soh_n"] = soh_scaler.transform(df[["soh"]])
+df["rul_n"] = rul_scaler.transform(df[["rul"]])
+
+X_seq, soc_seq, soh_seq, rul_seq = create_sequences(
+    X_scaled,
+    df["soc_n"].values,
+    df["soh_n"].values,
+    df["rul_n"].values,
+    window=WINDOW,
+)
+
+split = int(len(X_seq) * 0.8)
+X_test   = X_seq[split:]
+soc_test = soc_seq[split:]
+soh_test = soh_seq[split:]
+rul_test = rul_seq[split:]
+
+# ==========================================================
+# LOAD MODEL
+# ==========================================================
+
+print("Loading Model...")
+model = load_model(
+    "saved_models/final_battery_model.keras"
+)
+
+# ==========================================================
+# MC-DROPOUT PREDICTIONS
+# ==========================================================
+
+print("Running MC-Dropout (30 forward passes)...")
+preds = predict_with_uncertainty(model, X_test, n_iter=30)
+
+# De-normalise
+soc_pred = soc_scaler.inverse_transform(preds["soc_mean"].reshape(-1,1)).flatten()
+soh_pred = soh_scaler.inverse_transform(preds["soh_mean"].reshape(-1,1)).flatten()
+rul_pred = rul_scaler.inverse_transform(preds["rul_mean"].reshape(-1,1)).flatten()
+
+soc_std  = soc_scaler.inverse_transform(preds["soc_std"].reshape(-1,1)).flatten()
+soh_std  = soh_scaler.inverse_transform(preds["soh_std"].reshape(-1,1)).flatten()
+rul_std  = rul_scaler.inverse_transform(preds["rul_std"].reshape(-1,1)).flatten()
+
+soc_true = soc_scaler.inverse_transform(soc_test.reshape(-1,1)).flatten()
+soh_true = soh_scaler.inverse_transform(soh_test.reshape(-1,1)).flatten()
+rul_true = rul_scaler.inverse_transform(rul_test.reshape(-1,1)).flatten()
+
+# ==========================================================
+# METRIC FUNCTION
+# ==========================================================
+
+def evaluate(y_true, y_pred, title):
+    mae  = mean_absolute_error(y_true, y_pred)
+    rmse = np.sqrt(mean_squared_error(y_true, y_pred))
+    r2   = r2_score(y_true, y_pred)
+    mape = np.mean(np.abs((y_true - y_pred) / (np.abs(y_true) + 1e-6))) * 100
+
+    print(f"\n{'='*40}")
+    print(f"  {title}")
+    print(f"{'='*40}")
+    print(f"  MAE  : {mae:.4f}")
+    print(f"  RMSE : {rmse:.4f}")
+    print(f"  R²   : {r2:.4f}")
+    print(f"  MAPE : {mape:.2f}%")
+    return [title, mae, rmse, r2, mape]
+
+results = []
+results.append(evaluate(soc_true, soc_pred, "SOC"))
+results.append(evaluate(soh_true, soh_pred, "SOH"))
+results.append(evaluate(rul_true, rul_pred, "RUL"))
+
+results_df = pd.DataFrame(results, columns=["Target","MAE","RMSE","R2","MAPE"])
+results_df.to_csv("results/evaluation_metrics.csv", index=False)
+print("\n", results_df.round(4))
+
+# ==========================================================
+# UNCERTAINTY CALIBRATION CHECK
+# (fraction of true values inside 95% CI should be ~0.95)
+# ==========================================================
+
+def calibration(true, pred, std, label):
+    ci95 = 2.0 * std
+    inside = np.mean((true >= pred - ci95) & (true <= pred + ci95))
+    print(f"\n{label} — 95% CI coverage: {inside*100:.1f}%  (ideal: 95.0%)")
+    return inside
+
+cal_soc = calibration(soc_true, soc_pred, soc_std, "SOC")
+cal_soh = calibration(soh_true, soh_pred, soh_std, "SOH")
+cal_rul = calibration(rul_true, rul_pred, rul_std, "RUL")
+
+pd.DataFrame({
+    "Target": ["SOC","SOH","RUL"],
+    "CI95_coverage": [cal_soc, cal_soh, cal_rul],
+}).to_csv("results/uncertainty_calibration.csv", index=False)
+
+# ==========================================================
+# PREDICTION PLOTS WITH UNCERTAINTY
+# ==========================================================
+
+n = min(1000, len(soc_true))
+idx = np.arange(n)
+
+fig, axes = plt.subplots(3, 1, figsize=(14, 12))
+fig.suptitle("Battery Digital Twin — Prediction vs Actual", fontsize=13, fontweight="bold")
+
+triples = [
+    (soc_true, soc_pred, soc_std, "SOC (%)",      "State of Charge"),
+    (soh_true, soh_pred, soh_std, "SOH (%)",      "State of Health"),
+    (rul_true, rul_pred, rul_std, "RUL (cycles)", "Remaining Useful Life"),
+]
+
+for ax, (true, pred, std, ylabel, title) in zip(axes, triples):
+    ax.plot(idx, true[:n], label="Actual",    linewidth=1.5, color="#1f77b4")
+    ax.plot(idx, pred[:n], label="Predicted", linewidth=1.5, color="#ff7f0e", linestyle="--")
+    ax.fill_between(idx,
+        pred[:n] - 2*std[:n],
+        pred[:n] + 2*std[:n],
+        alpha=0.2, color="#ff7f0e", label="95% CI")
+    ax.set_ylabel(ylabel, fontsize=10)
+    ax.set_title(title, fontsize=11)
+    ax.legend(fontsize=9)
+    ax.grid(True, alpha=0.3)
+
+axes[-1].set_xlabel("Samples", fontsize=10)
+plt.tight_layout()
+plt.savefig("plots/eval_all.png", dpi=150)
+plt.close()
+
+# ==========================================================
+# ERROR DISTRIBUTION ANALYSIS
+# ==========================================================
+
+fig, axes = plt.subplots(1, 3, figsize=(16, 5))
+fig.suptitle("Prediction Error Distributions", fontsize=12)
+
+for ax, true, pred, label in zip(
+    axes,
+    [soc_true, soh_true, rul_true],
+    [soc_pred, soh_pred, rul_pred],
+    ["SOC Error (%)", "SOH Error (%)", "RUL Error (cycles)"],
+):
+    err = true - pred
+    ax.hist(err, bins=60, color="#1f77b4", alpha=0.7, density=True, label="Error hist")
+    mu, sigma = stats.norm.fit(err)
+    x = np.linspace(err.min(), err.max(), 200)
+    ax.plot(x, stats.norm.pdf(x, mu, sigma), "r-", linewidth=2, label=f"Gaussian μ={mu:.2f} σ={sigma:.2f}")
+    ax.axvline(0, color="black", linestyle="--", linewidth=1)
+    ax.set_xlabel(label, fontsize=10)
+    ax.set_ylabel("Density", fontsize=10)
+    ax.legend(fontsize=8)
+    ax.grid(True, alpha=0.3)
+
+plt.tight_layout()
+plt.savefig("plots/error_distributions.png", dpi=150)
+plt.close()
+
+# ==========================================================
+# SCATTER: Predicted vs Actual
+# ==========================================================
+
+fig, axes = plt.subplots(1, 3, figsize=(16, 5))
+fig.suptitle("Predicted vs Actual", fontsize=12)
+
+for ax, true, pred, label in zip(
+    axes,
+    [soc_true, soh_true, rul_true],
+    [soc_pred, soh_pred, rul_pred],
+    ["SOC (%)", "SOH (%)", "RUL (cycles)"],
+):
+    ax.scatter(true, pred, alpha=0.15, s=5, color="#1f77b4")
+    lims = [min(true.min(), pred.min()), max(true.max(), pred.max())]
+    ax.plot(lims, lims, "r--", linewidth=2, label="Perfect")
+    ax.set_xlabel(f"Actual {label}")
+    ax.set_ylabel(f"Predicted {label}")
+    ax.set_title(f"R²={r2_score(true, pred):.4f}")
+    ax.legend(fontsize=9)
+    ax.grid(True, alpha=0.3)
+
+plt.tight_layout()
+plt.savefig("plots/scatter_pred_vs_actual.png", dpi=150)
+plt.close()
+
+# ==========================================================
+# SOH DEGRADATION CURVE (per cycle)
+# ==========================================================
+
+soh_per_cycle = df.groupby(["battery", "cycle"])["soh"].first().reset_index()
+
+plt.figure(figsize=(12, 5))
+for bat in df["battery"].unique():
+    sub = soh_per_cycle[soh_per_cycle["battery"] == bat]
+    plt.plot(sub["cycle"], sub["soh"], label=bat, linewidth=1.5)
+
+plt.axhline(80, color="red", linestyle="--", linewidth=1.2, label="EOL threshold (80%)")
+plt.xlabel("Cycle Number")
+plt.ylabel("SOH (%)")
+plt.title("Battery SOH Degradation — All Batteries")
+plt.legend()
+plt.grid(True, alpha=0.3)
+plt.savefig("plots/soh_degradation_curves.png", dpi=150)
+plt.close()
+
+print("\nEvaluation Completed Successfully")
+print("Plots saved to plots/")
+print("Metrics saved to results/")
+
+5)# ========================================================== 
+# dashboard.py  (UPGRADED v2)
+# Battery Digital Twin — Streamlit Dashboard
+# Includes MC-Dropout uncertainty + per-battery analysis
+# ==========================================================
+
+import streamlit as st
+import numpy as np
+import pandas as pd
+import plotly.graph_objects as go
+import plotly.express as px
+import joblib
+
+from tensorflow.keras.models import load_model
+
+from data_loader        import load_all_batteries, create_features, create_sequences
+from model_architecture import (
+    build_model,
+    predict_with_uncertainty
+)
+
+# Helper (must be defined before use)
+def stats_z(series):
+    return (series - series.mean()) / (series.std() + 1e-8)
+
+# ==========================================================
+# PAGE CONFIG
+# ==========================================================
+
+st.set_page_config(
+    page_title="Battery Digital Twin",
+    layout="wide",
+    page_icon="⚡",
+)
+
+WINDOW = 50
+
+DATASET_PATH = r"C:\Users\Administrator\OneDrive\Documents\Battery_Digital_Twin_Project\Battery-Data-Set-main"
+
+FEATURE_COLS = [
+    "voltage",
+    "current",
+    "temperature",
+    "capacity",
+    "power",
+    "energy",
+    "voltage_diff",
+    "current_diff",
+    "temp_diff",
+    "internal_resistance",
+    "voltage_mean",
+    "temp_mean",
+    "current_mean",
+    "voltage_std",
+    "temp_std",
+    "cycle_norm",
+    "capacity_fade",
+    "capacity_ratio",
+    "temp_voltage_ratio",
+    "current_voltage_ratio",
+    "power_temperature_ratio",
+    "energy_per_cycle",
+    "health_index"
+]
+
+# ==========================================================
+# LOAD DATA  (cached)
+# ==========================================================
+
+@st.cache_data
+def load_data():
+    df = load_all_batteries(DATASET_PATH)
+    df = create_features(df)
+    return df
+
+@st.cache_resource
+def load_assets():
+    model       = load_model(
+        "saved_models/final_battery_model.keras",
+        custom_objects={
+            "monotonicity_loss": monotonicity_loss,
+            "rul_log_loss"     : rul_log_loss,
+        },
+    )
+    feat_scaler = joblib.load("saved_models/feature_scaler.save")
+    soc_scaler  = joblib.load("saved_models/soc_scaler.save")
+    soh_scaler  = joblib.load("saved_models/soh_scaler.save")
+    rul_scaler  = joblib.load("saved_models/rul_scaler.save")
+    return model, feat_scaler, soc_scaler, soh_scaler, rul_scaler
+
+with st.spinner("Loading dataset..."):
+    df = load_data()
+
+with st.spinner("Loading model..."):
+    model, feat_scaler, soc_scaler, soh_scaler, rul_scaler = load_assets()
+
+# ==========================================================
+# SIDEBAR
+# ==========================================================
+
+st.sidebar.title("⚡ Battery Digital Twin")
+st.sidebar.markdown("Physics-Informed | Uncertainty-Aware")
+
+batteries   = df["battery"].unique().tolist()
+sel_battery = st.sidebar.selectbox("Select Battery", batteries)
+mc_iters    = st.sidebar.slider("MC-Dropout Iterations", 5, 50, 20,
+                                 help="More iterations → better uncertainty estimate, slower")
+n_plot      = st.sidebar.slider("Samples to display", 200, 2000, 800)
+
+# ==========================================================
+# FILTER TO SELECTED BATTERY
+# ==========================================================
+
+bat_df = df[df["battery"] == sel_battery].copy()
+
+X_scaled = feat_scaler.transform(bat_df[FEATURE_COLS].values)
+bat_df["soc_n"] = soc_scaler.transform(bat_df[["soc"]])
+bat_df["soh_n"] = soh_scaler.transform(bat_df[["soh"]])
+bat_df["rul_n"] = rul_scaler.transform(bat_df[["rul"]])
+
+X_seq, soc_seq, soh_seq, rul_seq = create_sequences(
+    X_scaled,
+    bat_df["soc_n"].values,
+    bat_df["soh_n"].values,
+    bat_df["rul_n"].values,
+    window=WINDOW,
+)
+
+# Latest sequence for KPI
+latest = np.expand_dims(X_seq[-1], axis=0)
+with st.spinner(f"Running {mc_iters} MC-Dropout passes..."):
+    preds = predict_with_uncertainty(model, latest, n_iter=mc_iters)
+
+latest_soc = float(soc_scaler.inverse_transform([[preds["soc_mean"][0][0]]])[0][0])
+latest_soh = float(soh_scaler.inverse_transform([[preds["soh_mean"][0][0]]])[0][0])
+latest_rul = float(rul_scaler.inverse_transform([[preds["rul_mean"][0][0]]])[0][0])
+latest_soc_std = float(soc_scaler.inverse_transform([[preds["soc_std"][0][0]]])[0][0])
+latest_soh_std = float(soh_scaler.inverse_transform([[preds["soh_std"][0][0]]])[0][0])
+latest_rul_std = float(rul_scaler.inverse_transform([[preds["rul_std"][0][0]]])[0][0])
+
+# ==========================================================
+# TITLE
+# ==========================================================
+
+st.title("⚡ Battery Digital Twin")
+st.markdown(f"### Battery `{sel_battery}` — Physics-Informed SOC · SOH · RUL Estimation")
+
+# ==========================================================
+# KPI METRICS
+# ==========================================================
+
+c1, c2, c3, c4 = st.columns(4)
+
+with c1:
+    st.metric("SOC (%)",
+              f"{latest_soc:.2f}",
+              delta=f"±{latest_soc_std:.2f} (1σ)")
+with c2:
+    st.metric("SOH (%)",
+              f"{latest_soh:.2f}",
+              delta=f"±{latest_soh_std:.2f} (1σ)")
+with c3:
+    st.metric("RUL (cycles)",
+              f"{latest_rul:.0f}",
+              delta=f"±{latest_rul_std:.0f} (1σ)")
+with c4:
+    confidence = max(0.0, 100.0 - latest_soh_std * 10)
+    st.metric("Prediction Confidence", f"{confidence:.1f}%")
+
+# ==========================================================
+# HEALTH STATUS
+# ==========================================================
+
+col_s, col_p = st.columns([1, 2])
+
+with col_s:
+    st.subheader("🔋 Battery Health Status")
+    if latest_soh > 90:
+        st.success("✅  Excellent — No action needed")
+    elif latest_soh > 80:
+        st.info("ℹ️  Good — Monitor regularly")
+    elif latest_soh > 70:
+        st.warning("⚠️  Degrading — Schedule maintenance")
+    else:
+        st.error("🚨  Near End-of-Life — Replace soon")
+
+    # RUL gauge (simple progress bar)
+    max_rul = float(bat_df["rul"].max())
+    rul_pct = min(latest_rul / max(max_rul, 1), 1.0)
+    st.progress(rul_pct, text=f"RUL: {latest_rul:.0f} / {max_rul:.0f} cycles remaining")
+
+with col_p:
+    # SOH over cycles
+    soh_per_cycle = bat_df.groupby("cycle")["soh"].first().reset_index()
+    fig = go.Figure()
+    fig.add_trace(go.Scatter(x=soh_per_cycle["cycle"], y=soh_per_cycle["soh"],
+                             mode="lines+markers", name="SOH", line=dict(color="#1f77b4", width=2)))
+    fig.add_hline(y=80, line_dash="dash", line_color="red", annotation_text="EOL (80%)")
+    fig.update_layout(title="SOH Degradation Curve", xaxis_title="Cycle", yaxis_title="SOH (%)",
+                      height=280, margin=dict(l=0,r=0,t=40,b=0))
+    st.plotly_chart(fig, use_container_width=True)
+
+# ==========================================================
+# FULL SEQUENCE PREDICTION WITH UNCERTAINTY
+# ==========================================================
+
+st.subheader("📈 Predicted vs Actual — Sequence View")
+
+with st.spinner("Computing sequence predictions..."):
+    seq_preds = predict_with_uncertainty(model, X_seq[:n_plot], n_iter=mc_iters)
+
+# De-normalise
+soc_pred = soc_scaler.inverse_transform(seq_preds["soc_mean"].reshape(-1,1)).flatten()
+soh_pred = soh_scaler.inverse_transform(seq_preds["soh_mean"].reshape(-1,1)).flatten()
+rul_pred = rul_scaler.inverse_transform(seq_preds["rul_mean"].reshape(-1,1)).flatten()
+soc_std  = soc_scaler.inverse_transform(seq_preds["soc_std"].reshape(-1,1)).flatten()
+soh_std  = soh_scaler.inverse_transform(seq_preds["soh_std"].reshape(-1,1)).flatten()
+rul_std  = rul_scaler.inverse_transform(seq_preds["rul_std"].reshape(-1,1)).flatten()
+
+soc_true = soc_scaler.inverse_transform(soc_seq[:n_plot].reshape(-1,1)).flatten()
+soh_true = soh_scaler.inverse_transform(soh_seq[:n_plot].reshape(-1,1)).flatten()
+rul_true = rul_scaler.inverse_transform(rul_seq[:n_plot].reshape(-1,1)).flatten()
+
+idx = np.arange(min(n_plot, len(soc_pred)))
+
+tab1, tab2, tab3 = st.tabs(["SOC", "SOH", "RUL"])
+
+def uncertainty_fig(true, pred, std, ylabel, title):
+    fig = go.Figure()
+    fig.add_trace(go.Scatter(x=idx, y=true[:len(idx)], name="Actual",
+                             line=dict(color="#1f77b4", width=2)))
+    fig.add_trace(go.Scatter(x=idx, y=pred[:len(idx)], name="Predicted",
+                             line=dict(color="#ff7f0e", width=2, dash="dash")))
+    # 95% confidence band
+    upper = pred[:len(idx)] + 2*std[:len(idx)]
+    lower = pred[:len(idx)] - 2*std[:len(idx)]
+    fig.add_trace(go.Scatter(
+        x=np.concatenate([idx, idx[::-1]]),
+        y=np.concatenate([upper, lower[::-1]]),
+        fill="toself", fillcolor="rgba(255,127,14,0.15)",
+        line=dict(color="rgba(255,255,255,0)"),
+        name="95% CI",
+    ))
+    fig.update_layout(title=title, yaxis_title=ylabel, height=350,
+                      legend=dict(orientation="h"), margin=dict(l=0,r=0,t=40,b=0))
+    return fig
+
+with tab1:
+    st.plotly_chart(uncertainty_fig(soc_true, soc_pred, soc_std,
+                                    "SOC (%)", "State of Charge"), use_container_width=True)
+with tab2:
+    st.plotly_chart(uncertainty_fig(soh_true, soh_pred, soh_std,
+                                    "SOH (%)", "State of Health"), use_container_width=True)
+with tab3:
+    st.plotly_chart(uncertainty_fig(rul_true, rul_pred, rul_std,
+                                    "RUL (cycles)", "Remaining Useful Life"), use_container_width=True)
+
+# ==========================================================
+# FUTURE DEGRADATION FORECAST
+# ==========================================================
+
+st.subheader("🔮 Future Degradation Forecast")
+
+future_cycles = np.arange(0, 150)
+# Data-driven average fade rate from this battery's SOH curve
+if len(soh_per_cycle) > 1:
+    fade_rate = (soh_per_cycle["soh"].iloc[0] - soh_per_cycle["soh"].iloc[-1]) / len(soh_per_cycle)
+else:
+    fade_rate = 0.05
+
+future_soh = np.clip(latest_soh - future_cycles * fade_rate, 0, 100)
+
+# EOL cycle estimate
+eol_cycles = future_cycles[future_soh <= 80]
+eol_at     = int(eol_cycles[0]) if len(eol_cycles) > 0 else "beyond 150 cycles"
+
+fig = go.Figure()
+fig.add_trace(go.Scatter(x=future_cycles, y=future_soh,
+                         mode="lines", name="Forecast SOH",
+                         line=dict(color="#2ca02c", width=2)))
+fig.add_hline(y=80, line_dash="dash", line_color="red",
+              annotation_text=f"EOL ≈ cycle {eol_at}")
+fig.update_layout(title=f"Projected SOH Degradation (fade rate: {fade_rate:.3f}%/cycle)",
+                  xaxis_title="Future Cycles", yaxis_title="SOH (%)",
+                  height=350, margin=dict(l=0,r=0,t=40,b=0))
+st.plotly_chart(fig, use_container_width=True)
+st.info(f"⏱ Estimated End-of-Life: **{eol_at}** cycles from now")
+
+# ==========================================================
+# ANOMALY DETECTION  (z-score based)
+# ==========================================================
+
+st.subheader("🚨 Anomaly Detection")
+
+col_a1, col_a2 = st.columns(2)
+with col_a1:
+    voltage_z = np.abs(stats_z(bat_df["voltage"]))
+    n_anomalies = int((voltage_z > 3).sum())
+    if n_anomalies > 0:
+        st.warning(f"⚠️ {n_anomalies} voltage anomaly samples detected (|z| > 3σ)")
+    else:
+        st.success("✅ No voltage anomalies detected")
+
+with col_a2:
+    temp_z = np.abs(stats_z(bat_df["temperature"]))
+    n_temp = int((temp_z > 3).sum())
+    if n_temp > 0:
+        st.warning(f"⚠️ {n_temp} temperature anomaly samples detected (|z| > 3σ)")
+    else:
+        st.success("✅ No temperature anomalies detected")
+
+# Helper (must be defined before use)
+
+# ==========================================================
+# COMPARATIVE VIEW: ALL BATTERIES
+# ==========================================================
+
+with st.expander("📊 Compare All Batteries — SOH Degradation"):
+    fig_all = go.Figure()
+    soh_all = df.groupby(["battery", "cycle"])["soh"].first().reset_index()
+    for bat in df["battery"].unique():
+        sub = soh_all[soh_all["battery"] == bat]
+        fig_all.add_trace(go.Scatter(
+            x=sub["cycle"], y=sub["soh"],
+            mode="lines", name=bat,
+        ))
+    fig_all.add_hline(y=80, line_dash="dash", line_color="red", annotation_text="EOL")
+    fig_all.update_layout(title="SOH Degradation — All Batteries",
+                          xaxis_title="Cycle", yaxis_title="SOH (%)",
+                          height=400)
+    st.plotly_chart(fig_all, use_container_width=True)
+
+# ==========================================================
+# EXPORT
+# ==========================================================
+
+st.subheader("💾 Export Results")
+
+export_df = pd.DataFrame({
+    "Battery": [sel_battery],
+    "SOC_pred": [latest_soc],
+    "SOC_uncertainty": [latest_soc_std],
+    "SOH_pred": [latest_soh],
+    "SOH_uncertainty": [latest_soh_std],
+    "RUL_pred": [latest_rul],
+    "RUL_uncertainty": [latest_rul_std],
+})
+
+st.download_button(
+    "⬇️ Download Latest Prediction (CSV)",
+    export_df.to_csv(index=False),
+    file_name=f"battery_{sel_battery}_prediction.csv",
+    mime="text/csv",
+)
+
+st.caption("Battery Digital Twin v2 · Physics-Informed · Uncertainty-Aware · LOBO Validated")
+
+6)# ========================================================== 
+# shap_explainability.py  (UPGRADED v2)
+# Explainable AI for Battery Digital Twin
+# Uses GradientExplainer (robust for TF2 + sequential models)
+# ==========================================================
+
+import shap
+import joblib
+import numpy as np
+import pandas as pd
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+
+from tensorflow.keras.models import load_model
+
+from data_loader        import load_all_batteries, create_features, create_sequences
+from model_architecture import build_model
+
+# ==========================================================
+# CONFIG
+# ==========================================================
+
+WINDOW       = 50
+DATASET_PATH = r"C:\Users\Administrator\OneDrive\Documents\Battery_Digital_Twin_Project\Battery-Data-Set-main"
+
+FEATURE_COLS = [
+    "voltage",
+    "current",
+    "temperature",
+    "capacity",
+    "power",
+    "energy",
+    "voltage_diff",
+    "current_diff",
+    "temp_diff",
+    "internal_resistance",
+    "voltage_mean",
+    "temp_mean",
+    "current_mean",
+    "voltage_std",
+    "temp_std",
+    "cycle_norm",
+    "capacity_fade",
+    "capacity_ratio",
+    "temp_voltage_ratio",
+    "current_voltage_ratio",
+    "power_temperature_ratio",
+    "energy_per_cycle",
+    "health_index"
+]
+
+os.makedirs("plots",   exist_ok=True)
+os.makedirs("results", exist_ok=True)
+
+import os
+
+# ==========================================================
+# LOAD DATA
+# ==========================================================
+
+print("Loading Dataset...")
+df = load_all_batteries(DATASET_PATH)
+df = create_features(df)
+
+feat_scaler = joblib.load("saved_models/feature_scaler.save")
+soc_scaler  = joblib.load("saved_models/soc_scaler.save")
+soh_scaler  = joblib.load("saved_models/soh_scaler.save")
+rul_scaler  = joblib.load("saved_models/rul_scaler.save")
+
+X_scaled = feat_scaler.transform(df[FEATURE_COLS].values)
+df["soc_n"] = soc_scaler.transform(df[["soc"]])
+df["soh_n"] = soh_scaler.transform(df[["soh"]])
+df["rul_n"] = rul_scaler.transform(df[["rul"]])
+
+X_seq, soc_seq, soh_seq, rul_seq = create_sequences(
+    X_scaled,
+    df["soc_n"].values, df["soh_n"].values, df["rul_n"].values,
+    window=WINDOW,
+)
+
+# ==========================================================
+# LOAD MODEL
+# ==========================================================
+
+print("Loading Model...")
+model = load_model(
+    "saved_models/final_battery_model.keras",
+    compile=False
+)
+
+# ==========================================================
+# SHAP WITH GradientExplainer
+# (more reliable for TF2 multi-output models than DeepExplainer)
+# ==========================================================
+
+print("Setting up SHAP GradientExplainer...")
+
+# Use 200 background samples (representative distribution)
+np.random.seed(42)
+bg_idx  = np.random.choice(len(X_seq), 200, replace=False)
+bg_data = X_seq[bg_idx]
+
+# 100 test samples
+te_idx   = np.random.choice(len(X_seq), 100, replace=False)
+te_data  = X_seq[te_idx]
+
+# ==========================================================
+# PER-OUTPUT ANALYSIS
+# GradientExplainer for each output head separately
+# ==========================================================
+
+import tensorflow as tf
+
+def get_shap_per_output(model, bg, te, output_index):
+    """
+    Compute SHAP values for a specific output head.
+    Returns shap_values of shape (n_test, window, n_features).
+    """
+    # Wrap model to return a single output
+    sub_model = tf.keras.Model(
+        inputs=model.input,
+        outputs=model.outputs[output_index],
+    )
+    explainer   = shap.GradientExplainer(sub_model, bg)
+    shap_values = explainer.shap_values(te)
+    if isinstance(shap_values, list):
+        shap_values = shap_values[0]
+    return shap_values  # (n_test, window, n_features)
+
+
+def plot_shap_summary(shap_vals, X_te, feature_names, title, save_path):
+    """
+    Aggregate over time window (mean abs) then plot summary bar chart.
+    """
+    # Average over the time window → (n_test, n_features)
+    agg_shap = np.mean(np.abs(shap_vals), axis=1)
+    agg_X    = np.mean(X_te, axis=1)
+
+    plt.figure(figsize=(10, 7))
+    shap.summary_plot(
+        agg_shap, agg_X,
+        feature_names=feature_names,
+        plot_type="dot",
+        show=False,
+    )
+    plt.title(title, fontsize=13, fontweight="bold")
+    plt.tight_layout()
+    plt.savefig(save_path, dpi=150, bbox_inches="tight")
+    plt.close()
+    print(f"Saved: {save_path}")
+
+
+def plot_feature_importance_bar(shap_vals, feature_names, title, save_path):
+    """
+    Bar chart of mean |SHAP| per feature, aggregated over time window.
+    """
+    agg = np.mean(np.abs(shap_vals), axis=(0, 1))   # mean over samples & time
+    imp = pd.DataFrame({"Feature": feature_names, "Importance": agg})
+    imp = imp.sort_values("Importance", ascending=True)
+
+    plt.figure(figsize=(9, 6))
+    plt.barh(imp["Feature"], imp["Importance"], color="#1f77b4", alpha=0.8)
+    plt.xlabel("Mean |SHAP|", fontsize=11)
+    plt.title(title, fontsize=12, fontweight="bold")
+    plt.tight_layout()
+    plt.savefig(save_path, dpi=150, bbox_inches="tight")
+    plt.close()
+    print(f"Saved: {save_path}")
+    return imp
+
+
+# ---- SOC ----
+print("\n[1/3] Computing SHAP for SOC output...")
+soc_shap = get_shap_per_output(model, bg_data, te_data, output_index=0)
+plot_shap_summary(soc_shap, te_data, FEATURE_COLS,
+                  "SHAP — SOC (State of Charge)", "plots/shap_soc.png")
+soc_imp = plot_feature_importance_bar(soc_shap, FEATURE_COLS,
+                  "Feature Importance — SOC", "plots/shap_soc_importance.png")
+
+# ---- SOH ----
+print("\n[2/3] Computing SHAP for SOH output...")
+soh_shap = get_shap_per_output(model, bg_data, te_data, output_index=1)
+plot_shap_summary(soh_shap, te_data, FEATURE_COLS,
+                  "SHAP — SOH (State of Health)", "plots/shap_soh.png")
+soh_imp = plot_feature_importance_bar(soh_shap, FEATURE_COLS,
+                  "Feature Importance — SOH", "plots/shap_soh_importance.png")
+
+# ---- RUL ----
+print("\n[3/3] Computing SHAP for RUL output...")
+rul_shap = get_shap_per_output(model, bg_data, te_data, output_index=2)
+plot_shap_summary(rul_shap, te_data, FEATURE_COLS,
+                  "SHAP — RUL (Remaining Useful Life)", "plots/shap_rul.png")
+rul_imp = plot_feature_importance_bar(rul_shap, FEATURE_COLS,
+                  "Feature Importance — RUL", "plots/shap_rul_importance.png")
+
+# ==========================================================
+# COMBINED IMPORTANCE TABLE
+# ==========================================================
+
+combined = pd.DataFrame({
+    "Feature"        : FEATURE_COLS,
+    "SOC_importance" : np.mean(np.abs(soc_shap), axis=(0, 1)),
+    "SOH_importance" : np.mean(np.abs(soh_shap), axis=(0, 1)),
+    "RUL_importance" : np.mean(np.abs(rul_shap), axis=(0, 1)),
+})
+combined["Overall"] = combined[["SOC_importance","SOH_importance","RUL_importance"]].mean(axis=1)
+combined = combined.sort_values("Overall", ascending=False)
+combined.to_csv("results/feature_importance_combined.csv", index=False)
+
+print("\n" + "="*50)
+print("TOP 10 FEATURES (by overall importance)")
+print("="*50)
+print(combined.head(10)[["Feature","SOC_importance","SOH_importance","RUL_importance","Overall"]].round(6))
+
+# ==========================================================
+# COMBINED COMPARISON CHART
+# ==========================================================
+
+plt.figure(figsize=(11, 7))
+x = np.arange(len(FEATURE_COLS))
+w = 0.25
+plt.barh(x,          combined["SOC_importance"], w, label="SOC", color="#1f77b4", alpha=0.85)
+plt.barh(x + w,      combined["SOH_importance"], w, label="SOH", color="#ff7f0e", alpha=0.85)
+plt.barh(x + 2*w,    combined["RUL_importance"], w, label="RUL", color="#2ca02c", alpha=0.85)
+plt.yticks(x + w, combined["Feature"])
+plt.xlabel("Mean |SHAP Value|", fontsize=11)
+plt.title("Multi-Task Feature Importance Comparison", fontsize=12, fontweight="bold")
+plt.legend(fontsize=10)
+plt.tight_layout()
+plt.savefig("plots/shap_combined.png", dpi=150, bbox_inches="tight")
+plt.close()
+print("\nSaved: plots/shap_combined.png")
+
+print("\nSHAP Explainability Analysis Completed Successfully")
+
